@@ -10,7 +10,7 @@ from lsyzwmworkcore.node_change_tracker import NodeChangeTracker
 from lsyzwmworkcore.worker_manager import WorkerManager, worker_manager
 from lsyzwmworkcore.listener_manager import ListenerManager, listener_manager
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 __all__ = [
     "WorkerBase",
