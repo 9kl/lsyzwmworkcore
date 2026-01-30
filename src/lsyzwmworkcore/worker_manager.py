@@ -1,7 +1,7 @@
 import logging
 from typing import Dict, List, Optional, Type
 
-from lsyzwmworkcore.base import WorkerBase
+from lsyzwmworkcore.worker_base import WorkerBase
 
 log = logging.getLogger("lsyzwm_work_core")
 
