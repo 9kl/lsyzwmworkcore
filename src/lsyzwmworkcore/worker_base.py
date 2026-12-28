@@ -197,7 +197,7 @@ class WorkerBase(ABC):
         :param job_id: 任务ID
         :param worker_name: worker名称
         :param payload: 任务负载数据
-        :param delay_ts: 延迟时间戳
+        :param delay_ts: 从提交到触发的延迟秒数
         :param who: 创建者标识
         :param worker_sid: worker实例ID，可选
         :param task_type: 任务类型，默认'random'

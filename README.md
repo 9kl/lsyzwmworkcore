@@ -17,12 +17,20 @@
 pip install lsyzwmworkcore
 ```
 
+## 数据流和身份认证
+
+Worker 通过 `MasterZooClient` 注册临时节点并监听任务。任务节点变化时，`NodeChangeTracker` 筛选新增 ID，`WorkerBase` 将处理工作交给 Twisted reactor。创建或移除调度作业时，WorkCore 向 ZooKeeper 写入请求，Master 异步执行。返回的 ID 用于标识这次请求，不能据此判断作业是否执行成功。
+
+需要 digest 认证时，可在下面的客户端构造函数中传入 `auth_data=("digest", os.environ["ZWM_ZK_CREDENTIAL"])`，并先导入 `os`。该环境变量由调用方提供，内容为 Worker 专用的 `用户名:密码`。RPC 的 `X-API-Key` 不用于 ZooKeeper。
+
+SDK 0.0.11 在连接成功后提交 digest 凭据。若连接串包含 chroot（例如 `zk.example.com:2181/alpha`），Kazoo 在提交凭据前会检查该路径。若该检查需要认证，连接可能失败。部署前请验证站点的路径与 ACL 配置，保持业务节点的权限限制。
+
 ## 快速开始
 
 ### 1. 定义 Worker
 
 ```python
-from lsyzwmworkcore.base import WorkerBase
+from lsyzwmworkcore import WorkerBase
 from lsyzwm_master_sdk import MasterZooClient
 
 
@@ -59,13 +67,18 @@ class MyWorker(WorkerBase):
 from lsyzwm_master_sdk import MasterZooClient
 
 # 初始化 ZooKeeper 客户端
-zk_client = MasterZooClient(hosts="localhost:2181")
+zk_client = MasterZooClient(zk_hosts="localhost:2181")
 zk_client.start()
 
 # 创建并启动 Worker
 worker = MyWorker(sid=1, zk_client=zk_client)
 worker.register()      # 注册 Worker 实例
 worker.watch_tasks()   # 开始监听任务
+
+# 独立脚本需要启动 Twisted 事件循环。应用已有 reactor 时复用它。
+from twisted.internet import reactor
+reactor.addSystemEventTrigger("before", "shutdown", zk_client.stop)
+reactor.run()
 ```
 
 ### 3. 使用 WorkerManager（可选）
@@ -73,11 +86,19 @@ worker.watch_tasks()   # 开始监听任务
 ```python
 from lsyzwmworkcore.worker_manager import worker_manager
 
-# 注册 Worker 类
-worker_manager.register_worker_class(MyWorker)
+# 以下代码可替代上例中直接创建 Worker 的步骤，放在 zk_client.start() 后。
+# 管理器会无参实例化 Worker，因此在子类中传入已连接的客户端。
+class ManagedWorker(MyWorker):
+    def __init__(self):
+        super().__init__(sid=1, zk_client=zk_client)
+
+
+worker_manager.register_worker_class(ManagedWorker)
 
 # 获取 Worker 实例
 worker = worker_manager.get_worker("my_worker")
+worker.register()
+worker.watch_tasks()
 
 # 获取所有 Worker
 all_workers = worker_manager.get_all_workers()
@@ -111,22 +132,25 @@ Worker 抽象基类，提供：
 | `watch_tasks()` | 监听任务节点变化 |
 | `get_task_value(task_id, as_json)` | 获取任务数据 |
 | `add_task_node(worker_name, payload, ...)` | 添加任务到其他 Worker |
-| `add_self_task_node(payload, ...)` | 添加任务到当前实例 |
+| `add_self_task_node(worker_name, payload, ...)` | 添加任务到当前实例 |
 
 ### NodeChangeTracker
 
 节点变更跟踪器，用于增量检测：
 
 ```python
+from lsyzwmworkcore import NodeChangeTracker
+
 tracker = NodeChangeTracker(worker_name="my_worker")
+current_node_ids = ["task-001", "task-002"]
 
 # 获取新增节点
 new_nodes = tracker.get_new_nodes(current_node_ids)
 
 # 标记状态
-tracker.mark_processing(node_id)
-tracker.mark_completed(node_id)
-tracker.mark_failed(node_id, remove_from_processing=True)
+for node_id in new_nodes:
+    tracker.mark_processing(node_id)
+    tracker.mark_completed(node_id)
 ```
 
 ### WorkerManager
@@ -136,7 +160,7 @@ Worker 管理器（单例模式）：
 ```python
 from lsyzwmworkcore.worker_manager import worker_manager
 
-worker_manager.register_worker_class(MyWorker)
+worker_manager.register_worker_class(ManagedWorker)
 worker = worker_manager.get_worker("my_worker")
 names = worker_manager.get_worker_names()
 ```
@@ -149,7 +173,7 @@ worker.create_delay_job_node(
     job_id="job_001",
     worker_name="target_worker",
     payload={"action": "process"},
-    delay_ts=int(time.time()) + 3600,  # 1小时后执行
+    delay_ts=3600,  # 1小时后执行
     who=worker.worker_id
 )
 
@@ -184,11 +208,17 @@ worker.set_worker_instance_cache_value("state", {"status": "running"})
 state = worker.get_worker_instance_cache_value("state", as_json=True)
 ```
 
+## 独立监听器
+
+`ListenerBase` 适用于需要常驻线程的监听任务。子类实现 `listener_name`、`_run()` 和 `_cleanup()`，在清理时唤醒等待中的线程并释放外部连接。通过 `listener_manager.start_listener(listener)` 启动，使用 `stop_listener(listener_id)` 停止，应用退出时调用 `stop_all()`。这与 `WorkerBase.watch_tasks()` 的任务节点监听各自独立。
+
 ## 依赖
 
 - Python >= 3.8
 - Twisted == 24.11.0
-- lsyzwm-master-sdk == 0.0.9
+- `lsyzwm-master-sdk>=0.0.11,<0.1`
+
+WorkCore 0.0.5 要求 [Master SDK](https://pypi.org/project/lsyzwm-master-sdk/) 至少为 0.0.11。应用若固定了旧版 SDK，请同步更新依赖声明和锁文件。使用 `MasterZooClient` 的 Worker 通过 ZooKeeper 认证。调用 Master 的 XML-RPC 接口时，请按 SDK 文档单独配置 API 密钥。
 
 ## License
 
