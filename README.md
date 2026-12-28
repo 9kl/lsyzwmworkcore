@@ -1,224 +1,97 @@
 # lsyzwmworkcore
 
-简化 Worker 任务分发与执行的核心库，基于 ZooKeeper 实现分布式任务调度。
-
-## 特性
-
-- 🚀 **简单易用** - 继承 `WorkerBase`，实现 `process_task` 方法即可
-- 🔄 **生命周期钩子** - 提供 `on_task_started`、`on_task_completed`、`on_task_failed` 钩子方法
-- 📡 **自动监听** - 基于 ZooKeeper Watch 机制自动监听任务变化
-- 🔧 **增量处理** - 内置 `NodeChangeTracker` 避免重复处理
-- ⏰ **定时任务** - 支持延时任务、Cron 任务、间隔任务
-- 💾 **缓存支持** - Worker 级别和实例级别的缓存节点管理
+基于 ZooKeeper 和 Twisted 的 Worker 开发库。应用通过 [Master SDK](https://pypi.org/project/lsyzwm-master-sdk/) 连接 ZooKeeper，使用 `WorkerBase` 注册实例、监听任务和处理业务数据。
 
 ## 安装
 
+需要 Python 3.8 或更高版本。安装时会自动引入 `lsyzwm-master-sdk>=0.0.12,<0.1` 和 `Twisted==24.11.0`。
+
 ```bash
-pip install lsyzwmworkcore
+python -m pip install -U lsyzwmworkcore
 ```
-
-## 数据流和身份认证
-
-Worker 通过 `MasterZooClient` 注册临时节点并监听任务。任务节点变化时，`NodeChangeTracker` 筛选新增 ID，`WorkerBase` 将处理工作交给 Twisted reactor。创建或移除调度作业时，WorkCore 向 ZooKeeper 写入请求，Master 异步执行。返回的 ID 用于标识这次请求，不能据此判断作业是否执行成功。
-
-需要 digest 认证时，可在下面的客户端构造函数中传入 `auth_data=("digest", os.environ["ZWM_ZK_CREDENTIAL"])`，并先导入 `os`。该环境变量由调用方提供，内容为 Worker 专用的 `用户名:密码`。RPC 的 `X-API-Key` 不用于 ZooKeeper。
-
-SDK 0.0.11 在连接成功后提交 digest 凭据。若连接串包含 chroot（例如 `zk.example.com:2181/alpha`），Kazoo 在提交凭据前会检查该路径。若该检查需要认证，连接可能失败。部署前请验证站点的路径与 ACL 配置，保持业务节点的权限限制。
 
 ## 快速开始
 
-### 1. 定义 Worker
+以下示例注册 `inventory-1`，监听该实例的任务并读取 JSON 数据。
 
 ```python
-from lsyzwmworkcore import WorkerBase
+from twisted.internet import reactor
 from lsyzwm_master_sdk import MasterZooClient
+from lsyzwmworkcore import WorkerBase
 
 
-class MyWorker(WorkerBase):
-    @property
-    def worker_name(self) -> str:
-        return "my_worker"
+class InventoryWorker(WorkerBase):
+    worker_name = "inventory"
 
     def process_task(self, task_id: str) -> None:
-        """处理单个任务（必须实现）"""
-        # 获取任务数据
         data = self.get_task_value(task_id, as_json=True)
-        
-        # 处理业务逻辑
-        print(f"处理任务: {task_id}, 数据: {data}")
+        print(task_id, data)
 
-    # 可选：重载钩子方法
-    def on_task_started(self, task_id: str) -> None:
-        super().on_task_started(task_id)
-        print(f"任务开始: {task_id}")
 
-    def on_task_completed(self, task_id: str) -> None:
-        super().on_task_completed(task_id)
-        print(f"任务完成: {task_id}")
-
-    def on_task_failed(self, task_id: str, exception: Exception = None) -> None:
-        super().on_task_failed(task_id, exception)
-        print(f"任务失败: {task_id}, 错误: {exception}")
+with MasterZooClient(
+    "zk.example.com:2181/alpha",
+    auth_data=("digest", "username:password"),
+) as zk:
+    worker = InventoryWorker(sid=1, zk_client=zk)
+    worker.register()
+    worker.watch_tasks()
+    reactor.run()
 ```
 
-### 2. 启动 Worker
+- **连接路径**　SDK 自动追加 `/lsyzwm`。Master 的 `zoo_conf.root` 为 `/alpha/lsyzwm` 时，连接串以 `/alpha` 结尾。使用默认根路径时，只填写主机和端口。
+- **身份认证**　`auth_data` 使用 Worker 的 ZooKeeper 凭据。SDK 在检查 chroot 前发送凭据，重连时自动重新认证。允许匿名访问时可省略该参数。
+- **实例与连接**　同一 Worker 的在线实例应使用不同的 `sid`。监听期间需保持连接。应用已运行 Twisted reactor 时，复用现有事件循环并在退出时关闭客户端。
+
+## 任务处理
+
+`NodeChangeTracker` 筛选新增任务 ID，`WorkerBase` 在 reactor 线程中依次调用以下方法。请避免在该线程中执行耗时的阻塞操作。
+
+| 方法 | 默认行为 |
+| --- | --- |
+| `on_task_started(task_id)` | 标记任务为处理中 |
+| `process_task(task_id)` | 由子类实现业务逻辑 |
+| `on_task_completed(task_id)` | 处理成功后标记完成并删除任务节点 |
+| `on_task_failed(task_id, exception)` | 处理异常时标记失败并删除任务节点 |
+
+如需保留失败任务，可重写 `on_task_failed` 并自行管理任务状态和节点。
+
+## 任务分发与调度
+
+以下示例在 Worker 方法中调用。
 
 ```python
-from lsyzwm_master_sdk import MasterZooClient
-
-# 初始化 ZooKeeper 客户端
-zk_client = MasterZooClient(zk_hosts="localhost:2181")
-zk_client.start()
-
-# 创建并启动 Worker
-worker = MyWorker(sid=1, zk_client=zk_client)
-worker.register()      # 注册 Worker 实例
-worker.watch_tasks()   # 开始监听任务
-
-# 独立脚本需要启动 Twisted 事件循环。应用已有 reactor 时复用它。
-from twisted.internet import reactor
-reactor.addSystemEventTrigger("before", "shutdown", zk_client.stop)
-reactor.run()
+payload = {"warehouse": "A01"}
+self.add_task_node("report", payload, worker_sid=2)
+self.add_self_task_node(self.worker_name, payload)
 ```
 
-### 3. 使用 WorkerManager（可选）
+指定 `worker_sid` 时，任务发送至对应实例。省略时默认随机选择一个在线实例，设置 `task_type="broadcast"` 可发送给所有在线实例。
+
+| 调度方式 | 调用示例 |
+| --- | --- |
+| 60 秒后执行一次 | `self.create_delay_job_node("once", "report", payload, 60, self.worker_id)` |
+| 每天 09:00 执行 | `self.create_cron_job_node("daily", "report", payload, "0 9 * * *", self.worker_id)` |
+| 每 5 分钟执行 | `self.create_interval_job_node("poll", "report", payload, self.worker_id, minutes=5)` |
+| 移除作业 | `self.create_remove_job_node("poll", self.worker_id)` |
+
+调度方法将请求写入 ZooKeeper，返回请求 ID。Master 异步处理请求，作业执行结果需另行确认。
+
+## 缓存
 
 ```python
-from lsyzwmworkcore.worker_manager import worker_manager
+# 同名 Worker 的所有实例共享
+self.set_worker_cache_value("config", {"enabled": True})
+config = self.get_worker_cache_value("config", as_json=True)
 
-# 以下代码可替代上例中直接创建 Worker 的步骤，放在 zk_client.start() 后。
-# 管理器会无参实例化 Worker，因此在子类中传入已连接的客户端。
-class ManagedWorker(MyWorker):
-    def __init__(self):
-        super().__init__(sid=1, zk_client=zk_client)
-
-
-worker_manager.register_worker_class(ManagedWorker)
-
-# 获取 Worker 实例
-worker = worker_manager.get_worker("my_worker")
-worker.register()
-worker.watch_tasks()
-
-# 获取所有 Worker
-all_workers = worker_manager.get_all_workers()
+# 仅当前实例使用
+self.set_worker_instance_cache_value("state", {"status": "running"})
+state = self.get_worker_instance_cache_value("state", as_json=True)
 ```
 
-## 任务生命周期
+## 管理器与监听器
 
-```
-on_task_started(task_id)      # 钩子：任务开始，默认标记为处理中
-        ↓
-process_task(task_id)         # 核心：子类实现业务逻辑
-        ↓
-on_task_completed(task_id)    # 钩子：任务成功，默认标记完成并删除节点
-        或
-on_task_failed(task_id, ex)   # 钩子：任务失败，默认标记失败并删除节点
-```
-
-## 核心组件
-
-### WorkerBase
-
-Worker 抽象基类，提供：
-
-| 方法 | 说明 |
-|------|------|
-| `process_task(task_id)` | **抽象方法**，子类必须实现 |
-| `on_task_started(task_id)` | 钩子：任务开始 |
-| `on_task_completed(task_id)` | 钩子：任务完成 |
-| `on_task_failed(task_id, exception)` | 钩子：任务失败 |
-| `register()` | 注册 Worker 实例 |
-| `watch_tasks()` | 监听任务节点变化 |
-| `get_task_value(task_id, as_json)` | 获取任务数据 |
-| `add_task_node(worker_name, payload, ...)` | 添加任务到其他 Worker |
-| `add_self_task_node(worker_name, payload, ...)` | 添加任务到当前实例 |
-
-### NodeChangeTracker
-
-节点变更跟踪器，用于增量检测：
-
-```python
-from lsyzwmworkcore import NodeChangeTracker
-
-tracker = NodeChangeTracker(worker_name="my_worker")
-current_node_ids = ["task-001", "task-002"]
-
-# 获取新增节点
-new_nodes = tracker.get_new_nodes(current_node_ids)
-
-# 标记状态
-for node_id in new_nodes:
-    tracker.mark_processing(node_id)
-    tracker.mark_completed(node_id)
-```
-
-### WorkerManager
-
-Worker 管理器（单例模式）：
-
-```python
-from lsyzwmworkcore.worker_manager import worker_manager
-
-worker_manager.register_worker_class(ManagedWorker)
-worker = worker_manager.get_worker("my_worker")
-names = worker_manager.get_worker_names()
-```
-
-## 定时任务
-
-```python
-# 延时任务
-worker.create_delay_job_node(
-    job_id="job_001",
-    worker_name="target_worker",
-    payload={"action": "process"},
-    delay_ts=3600,  # 1小时后执行
-    who=worker.worker_id
-)
-
-# Cron 任务
-worker.create_cron_job_node(
-    job_id="job_002",
-    worker_name="target_worker",
-    payload={"action": "daily_report"},
-    cron="0 9 * * *",  # 每天9点执行
-    who=worker.worker_id
-)
-
-# 间隔任务
-worker.create_interval_job_node(
-    job_id="job_003",
-    worker_name="target_worker",
-    payload={"action": "heartbeat"},
-    who=worker.worker_id,
-    minutes=5  # 每5分钟执行
-)
-```
-
-## 缓存管理
-
-```python
-# Worker 级别缓存（所有实例共享）
-worker.set_worker_cache_value("config", {"key": "value"})
-config = worker.get_worker_cache_value("config", as_json=True)
-
-# 实例级别缓存（仅当前实例）
-worker.set_worker_instance_cache_value("state", {"status": "running"})
-state = worker.get_worker_instance_cache_value("state", as_json=True)
-```
-
-## 独立监听器
-
-`ListenerBase` 适用于需要常驻线程的监听任务。子类实现 `listener_name`、`_run()` 和 `_cleanup()`，在清理时唤醒等待中的线程并释放外部连接。通过 `listener_manager.start_listener(listener)` 启动，使用 `stop_listener(listener_id)` 停止，应用退出时调用 `stop_all()`。这与 `WorkerBase.watch_tasks()` 的任务节点监听各自独立。
-
-## 依赖
-
-- Python >= 3.8
-- Twisted == 24.11.0
-- `lsyzwm-master-sdk>=0.0.11,<0.1`
-
-WorkCore 0.0.5 要求 [Master SDK](https://pypi.org/project/lsyzwm-master-sdk/) 至少为 0.0.11。应用若固定了旧版 SDK，请同步更新依赖声明和锁文件。使用 `MasterZooClient` 的 Worker 通过 ZooKeeper 认证。调用 Master 的 XML-RPC 接口时，请按 SDK 文档单独配置 API 密钥。
+- `worker_manager.register_worker_class(cls)` 无参实例化 Worker，子类需自行提供 `sid` 和已连接的客户端。通过 `worker_manager.get_worker(name)` 获取实例，再调用 `register()` 和 `watch_tasks()`。
+- `ListenerBase` 用于独立的常驻监听线程。子类实现 `listener_name`、`_run()` 和 `_cleanup()`。使用 `listener_manager.start_listener(listener)` 启动，应用退出时调用 `listener_manager.stop_all()`。
 
 ## License
 

@@ -1,10 +1,16 @@
-"""Check the WorkCore integration with the installed Master SDK without a live cluster."""
+"""WorkCore tests. Set ZWM_TEST_ZK_HOSTS to include the live chroot test."""
 import json
+import os
+import secrets
 import threading
 import unittest
+from queue import Queue
 from unittest.mock import Mock, patch
 
-from lsyzwm_master_sdk import MasterZooClient
+from kazoo.client import KazooClient
+from kazoo.exceptions import NoAuthError
+from kazoo.security import make_digest_acl
+from lsyzwm_master_sdk import LsyzwmZooError, MasterZooClient
 from lsyzwmworkcore import ListenerBase, WorkerBase, listener_manager
 
 
@@ -85,3 +91,50 @@ class ListenerIntegration(unittest.TestCase):
         self.assertTrue(listener_manager.stop_listener(listener.listener_id))
         self.assertTrue(done.is_set())
         self.assertFalse(listener.is_running)
+
+
+@unittest.skipUnless(os.getenv("ZWM_TEST_ZK_HOSTS"), "Set ZWM_TEST_ZK_HOSTS to a disposable ZooKeeper server")
+class RestrictedChrootIntegration(unittest.TestCase):
+    def test_worker_lifecycle(self):
+        hosts = os.environ["ZWM_TEST_ZK_HOSTS"]
+        root = "/workcore-" + secrets.token_hex(12)
+        password = secrets.token_urlsafe(24)
+        auth = ("digest", "worker:" + password)
+        acl = [make_digest_acl("worker", password, all=True)]
+        admin = KazooClient(hosts=hosts, auth_data={auth})
+        self.addCleanup(admin.close)
+        self.addCleanup(admin.stop)
+        admin.start(timeout=5)
+        admin.create(root, acl=acl)
+        self.addCleanup(admin.delete, root, recursive=True)
+        admin.ensure_path(root + "/lsyzwm/workers", acl=acl)
+        admin.ensure_path(root + "/lsyzwm/tasks/inventory-2", acl=acl)
+
+        for invalid in (None, ("digest", "worker:wrong")):
+            with self.subTest(anonymous=invalid is None):
+                with self.assertRaises(LsyzwmZooError) as error:
+                    with MasterZooClient(hosts + root, auth_data=invalid):
+                        self.fail("Restricted chroot accepted invalid credentials")
+                self.assertEqual(error.exception.code, -2001)
+                self.assertIsInstance(error.exception.__cause__, NoAuthError)
+
+        registration = root + "/lsyzwm/workers/inventory-2"
+        task = root + "/lsyzwm/tasks/inventory-2/t1"
+        with MasterZooClient(hosts + root, auth_data=auth) as client:
+            worker = SampleWorker(sid=2, zk_client=client)
+            worker.register()
+            self.assertTrue(admin.exists(registration).ephemeralOwner)
+
+            # Drain the callback on the test thread without starting the global reactor.
+            pending = Queue()
+            with patch("lsyzwmworkcore.worker_base.reactor.callFromThread", side_effect=lambda fn, ids: pending.put((fn, ids))):
+                worker.watch_tasks()
+                admin.create(task, b'{"count":5}', acl=acl)
+                process, ids = pending.get(timeout=5)
+                self.assertEqual(set(ids), {"t1"})
+                process(ids)
+                self.assertEqual(worker.last_task["count"], 5)
+                self.assertIsNone(admin.exists(task))
+
+        self.assertIsNone(admin.exists(registration))
+        self.assertEqual(admin.get_acls(root)[0], acl)
