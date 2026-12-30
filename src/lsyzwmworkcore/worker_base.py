@@ -1,18 +1,21 @@
 import datetime
 import random
 import time
-from typing import List, Optional, Union, Dict
+from functools import partial
+from typing import TYPE_CHECKING, Optional, Union, Dict
 from abc import ABC, abstractmethod
 
 from lsyzwm_master_sdk import MasterZooClient
-from twisted.internet import reactor
 
 from kazoo.recipe.watchers import ChildrenWatch
 
-from lsyzwmworkcore.node_change_tracker import NodeChangeTracker
+if TYPE_CHECKING:
+    from .task_scheduler import TaskScheduler
 
 
 class WorkerBase(ABC):
+    max_concurrency: Optional[int] = None
+
     def __init__(self, sid: int, zk_client: MasterZooClient) -> None:
         """
         初始化Worker基类
@@ -25,62 +28,21 @@ class WorkerBase(ABC):
         # 唯一标识 worker 实例
         self.worker_id: str = f"{self.worker_name}-{self.sid}"
 
-        # 初始化节点变更跟踪器
-        self.task_tracker = NodeChangeTracker(worker_name=self.worker_name)
-
     @property
     @abstractmethod
     def worker_name(self) -> str:
         """子类必须实现此属性，返回 worker 名称"""
         pass
 
-    def process_tasks(self, task_ids: List[str]) -> None:
-        """批量处理任务（框架方法，不建议重载）"""
-        for task_id in task_ids:
-            self.on_task_started(task_id)
-            try:
-                self.process_task(task_id)
-                self.on_task_completed(task_id)
-            except Exception as ex:
-                self.on_task_failed(task_id, ex)
-
     def on_task_started(self, task_id: str) -> None:
-        """
-        任务开始钩子，子类可重载以添加自定义逻辑。
-
-        默认行为：标记任务为处理中。
-        重载时可调用 super().on_task_started(task_id) 保留默认行为，
-        或完全自定义。
-
-        :param task_id: 任务ID
-        """
-        self.task_tracker.mark_processing(task_id)
+        """任务开始钩子，在业务线程中执行。"""
 
     def on_task_completed(self, task_id: str) -> None:
-        """
-        任务完成钩子，子类可重载以添加自定义逻辑。
-
-        默认行为：标记完成并删除任务节点。
-        重载时可调用 super().on_task_completed(task_id) 保留默认行为，
-        或完全自定义（如不删除节点）。
-
-        :param task_id: 任务ID
-        """
-        self.task_tracker.mark_completed(task_id)
+        """默认删除成功任务。"""
         self.delete_task_node(task_id)
 
-    def on_task_failed(self, task_id: str, exception: Exception = None) -> None:
-        """
-        任务失败钩子，子类可重载以添加自定义逻辑。
-
-        默认行为：标记失败并删除任务节点。
-        重载时可调用 super().on_task_failed(task_id, exception) 保留默认行为，
-        或完全自定义（如不删除节点、记录日志、发送告警等）。
-
-        :param task_id: 任务ID
-        :param exception: 异常对象
-        """
-        self.task_tracker.mark_failed(task_id, remove_from_processing=True)
+    def on_task_failed(self, task_id: str, exception: Exception) -> None:
+        """默认删除失败任务。子类可以重写此方法以保留任务。"""
         self.delete_task_node(task_id)
 
     @abstractmethod
@@ -102,17 +64,10 @@ class WorkerBase(ABC):
         """注册 worker 实例（创建临时节点）"""
         self.zk_client.register_worker(self.worker_name, self.sid)
 
-    def tasks_change(self, task_ids: List[str]) -> None:
-        new_tasks = self.task_tracker.get_new_nodes(task_ids)
-        if not new_tasks:
-            return
-
-        # 将处理调度到 reactor 线程
-        reactor.callFromThread(self.process_tasks, new_tasks)
-
-    def watch_tasks(self) -> ChildrenWatch:
-        """监听 worker 实例的任务节点变化"""
-        return self.zk_client.watch_worker_tasks(self.worker_name, self.sid, self.tasks_change)
+    def watch_tasks(self, scheduler: "TaskScheduler") -> ChildrenWatch:
+        """注册任务目录监听，回调仅向进程共用的调度器传递快照。"""
+        scheduler.limit_for(self)
+        return self.zk_client.watch_worker_tasks(self.worker_name, self.sid, partial(scheduler.notify, self))
 
     def get_task_value(self, task_id: str, as_json: bool = False) -> Optional[Union[str, Dict]]:
         """

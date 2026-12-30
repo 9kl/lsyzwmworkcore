@@ -6,16 +6,16 @@ lsyzwmworkcore - 简化 Worker 任务分发与执行的核心库
 
 from lsyzwmworkcore.worker_base import WorkerBase
 from lsyzwmworkcore.listener_base import ListenerBase
-from lsyzwmworkcore.node_change_tracker import NodeChangeTracker
+from lsyzwmworkcore.task_scheduler import TaskScheduler
 from lsyzwmworkcore.worker_manager import WorkerManager, worker_manager
 from lsyzwmworkcore.listener_manager import ListenerManager, listener_manager
 
-__version__ = "0.0.6"
+__version__ = "0.0.7"
 
 __all__ = [
     "WorkerBase",
     "ListenerBase",
-    "NodeChangeTracker",
+    "TaskScheduler",
     "WorkerManager",
     "worker_manager",
     "ListenerManager",

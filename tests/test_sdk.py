@@ -4,7 +4,7 @@ import os
 import secrets
 import threading
 import unittest
-from queue import Queue
+from test_scheduler import scheduler_for
 from unittest.mock import Mock, patch
 
 from kazoo.client import KazooClient
@@ -33,18 +33,18 @@ class WorkerIntegration(unittest.TestCase):
         self.assertEqual(args[0], "/lsyzwm/workers/inventory-2")
         self.assertTrue(kwargs["ephemeral"])
         with patch("lsyzwm_master_sdk.zoo_client.ChildrenWatch") as watch:
-            self.worker.watch_tasks()
-            watch.assert_called_once_with(self.client.zk, "/lsyzwm/tasks/inventory-2", self.worker.tasks_change)
-
-    def test_dispatch_reads_and_acknowledges_each_new_task(self):
-        self.client.zk.get.return_value = b'{"count":5}', Mock(ctime=123)
-        with patch("lsyzwmworkcore.worker_base.reactor.callFromThread", side_effect=lambda fn, ids: fn(ids)) as schedule:
-            self.worker.tasks_change(["task-1"])
-            self.worker.tasks_change(["task-1"])
-            self.assertEqual(schedule.call_count, 1)
-        self.assertEqual(self.worker.last_task, {"count": 5, "_ctime": 123})
-        self.assertEqual(self.client.zk.delete.call_args.args[0], "/lsyzwm/tasks/inventory-2/task-1")
-        self.assertFalse(self.worker.task_tracker.is_processing("task-1"))
+            scheduler = scheduler_for(self)
+            self.worker.watch_tasks(scheduler)
+            zk, path, callback = watch.call_args.args
+            self.assertIs(zk, self.client.zk)
+            self.assertEqual(path, "/lsyzwm/tasks/inventory-2")
+            self.client.zk.get.return_value = b'{"count":5}', Mock(ctime=123)
+            callback(["task-1"])
+            callback(["task-1"])
+            scheduler.start()
+            scheduler.clock.until(lambda: self.client.zk.delete.called)
+            self.assertEqual(self.worker.last_task, {"count": 5, "_ctime": 123})
+            self.client.zk.delete.assert_called_once_with("/lsyzwm/tasks/inventory-2/task-1", recursive=True)
 
     def test_instance_task_and_cache_scope(self):
         self.worker.add_self_task_node("inventory", {"id": 5}, task_id="t1")
@@ -120,21 +120,22 @@ class RestrictedChrootIntegration(unittest.TestCase):
 
         registration = root + "/lsyzwm/workers/inventory-2"
         task = root + "/lsyzwm/tasks/inventory-2/t1"
+        released = threading.Event()
         with MasterZooClient(hosts + root, auth_data=auth) as client:
             worker = SampleWorker(sid=2, zk_client=client)
             worker.register()
-            self.assertTrue(admin.exists(registration).ephemeralOwner)
+            self.assertTrue(admin.exists(registration, watch=lambda event: released.set()).ephemeralOwner)
 
-            # Drain the callback on the test thread without starting the global reactor.
-            pending = Queue()
-            with patch("lsyzwmworkcore.worker_base.reactor.callFromThread", side_effect=lambda fn, ids: pending.put((fn, ids))):
-                worker.watch_tasks()
-                admin.create(task, b'{"count":5}', acl=acl)
-                process, ids = pending.get(timeout=5)
-                self.assertEqual(set(ids), {"t1"})
-                process(ids)
-                self.assertEqual(worker.last_task["count"], 5)
-                self.assertIsNone(admin.exists(task))
+            scheduler = scheduler_for(self)
+            worker.watch_tasks(scheduler)
+            scheduler.start()
+            admin.create(task, b'{"count":5}', acl=acl)
+            scheduler.clock.until(lambda: admin.exists(task) is None)
+            self.assertEqual(worker.last_task["count"], 5)
+            drained = scheduler.stop()
+            scheduler.clock.until(lambda: drained.called)
 
+        # A socket reset may leave the ephemeral node until session expiry.
+        self.assertTrue(released.wait(client.timeout * 2), "Worker registration was not released")
         self.assertIsNone(admin.exists(registration))
         self.assertEqual(admin.get_acls(root)[0], acl)
