@@ -143,6 +143,62 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.worker.seen, [1])
         self.assertIsNone(self.publisher.zk.exists(self.path))
 
+    def test_marker_lost_after_precheck_and_replacement_is_cleaned_by_new_receipt(self):
+        old = self.worker.load_task("reused").receipt
+        create = self.client.zk.create
+
+        def lost(path, **options):
+            self.replace()
+            create(path, **options)
+            raise ConnectionLoss()
+
+        with patch.object(self.client.zk, "create", side_effect=lost), self.assertRaises(ConnectionLoss):
+            old.acknowledge(self.client.zk)
+        self.assertEqual(len(self.publisher.zk.get_children(self.path)), 1)
+        self.start()
+        self.scheduler.clock.until(lambda: self.worker.seen and not self.scheduler._active)
+        self.assertEqual(self.worker.seen, [2])
+        self.assertIsNone(self.publisher.zk.exists(self.path))
+        self.assertEqual(self.scheduler.stats()["demo-1"]["retrying"], 0)
+
+    def test_same_marker_name_owned_by_another_session_is_not_reused(self):
+        from kazoo.exceptions import NodeExistsError
+
+        zk = self.client.zk
+        receipt = self.worker.load_task("reused").receipt
+        marker = f"{self.path}/_ack-{zk.client_id[0]}-{receipt.czxid}"
+        self.publisher.zk.create(marker, ephemeral=True)
+        with self.assertRaises(NodeExistsError):
+            receipt.acknowledge(zk)
+        self.assertEqual(zk.exists(marker).ephemeralOwner, self.publisher.zk.client_id[0])
+        self.publisher.zk.delete(marker)
+        self.assertTrue(receipt.acknowledge(zk))
+
+    def test_foreign_and_unrelated_children_are_preserved(self):
+        from kazoo.exceptions import NotEmptyError
+
+        zk = self.client.zk
+        session = zk.client_id[0]
+        receipt = self.worker.load_task("reused").receipt
+        stale = f"{self.path}/_ack-{session}-1"
+        foreign = f"{self.path}/_ack-{session}-2"
+        persistent = f"{self.path}/_ack-{session}-3"
+        future = f"{self.path}/_ack-{session}-{receipt.czxid + 1}"
+        zk.create(stale, ephemeral=True)
+        self.publisher.zk.create(foreign, ephemeral=True)
+        zk.create(persistent)
+        zk.create(future, ephemeral=True)
+        zk.create(self.path + "/other", ephemeral=True)
+        with self.assertRaises(NotEmptyError):
+            receipt.acknowledge(zk)
+        for path in (foreign, persistent, future, self.path + "/other"):
+            self.assertIsNotNone(zk.exists(path))
+            self.publisher.zk.delete(path)
+        # 旧标记的清理与原任务确认一起回滚。
+        self.assertIsNotNone(zk.exists(stale))
+        self.assertTrue(receipt.acknowledge(zk))
+        self.assertIsNone(zk.exists(self.path))
+
     def test_ack_reply_lost_then_recreated_before_retry(self):
         def lost(commit):
             commit()

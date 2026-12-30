@@ -38,7 +38,7 @@ class WorkerIntegration(unittest.TestCase):
             zk, path, callback = watch.call_args.args
             self.assertIs(zk, self.client.zk)
             self.assertEqual(path, "/lsyzwm/tasks/inventory-2")
-            stat = Mock(ctime=123, czxid=42, version=0)
+            stat = Mock(ctime=123, czxid=42, version=0, numChildren=1)
             self.client.zk.get.return_value = b'{"count":5}', stat
             self.client.zk.exists.return_value = stat
             txn = self.client.zk.transaction.return_value
@@ -53,7 +53,8 @@ class WorkerIntegration(unittest.TestCase):
             self.client.zk.delete.assert_not_called()
 
     def test_instance_task_and_cache_scope(self):
-        self.worker.add_self_task_node("inventory", {"id": 5}, task_id="t1")
+        report = self.worker.add_self_task_node("inventory", {"id": 5}, task_id="t1")
+        self.assertEqual((report["task_id"], report["success"]), ("t1", [2]))
         self.assertEqual(self.client.zk.create.call_args.args[0], "/lsyzwm/tasks/inventory-2/t1")
         self.client.zk.get.return_value = b"ready", Mock(ctime=123)
         self.assertEqual(self.worker.get_worker_cache_value("state"), "ready")
@@ -72,6 +73,9 @@ class WorkerIntegration(unittest.TestCase):
                 self.assertEqual(body["offline_policy"], "queue" if kind == "delay" else "skip")
                 for key, value in {**args, **options}.items():
                     self.assertEqual(body[key], value)
+        self.worker.create_interval_job_node("poll", "report", {}, self.worker.worker_id,
+                                             minutes=5, offline_policy="latest")
+        self.assertEqual(json.loads(self.client.zk.create.call_args.kwargs["value"])["offline_policy"], "latest")
         request_id = self.worker.create_remove_job_node("j1", self.worker.worker_id)
         self.assertEqual(self.client.zk.create.call_args.args[0], f"/lsyzwm/master_tasks/master_job_remove/{request_id}")
 

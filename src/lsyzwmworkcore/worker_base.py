@@ -89,7 +89,8 @@ class WorkerBase(ScheduledWorker):
         :param payload: 任务节点数据(字符串或字典，可以为None)
         :param worker_sid: 目标worker实例ID，可选
         :param task_id: 任务ID,可选
-        :param task_type: 任务类型，默认'random'
+        :param task_type: 仅未指定 SID 时使用
+        :return: 含任务 ID 和各 SID 投递结果的字典
         """
         if task_id is None:
             task_id = self.generate_task_id()
@@ -102,7 +103,8 @@ class WorkerBase(ScheduledWorker):
         :param worker_name: 目标worker名称
         :param payload: 任务节点数据(字符串或字典，可以为None)
         :param task_id: 任务ID,可选
-        :param task_type: 任务类型，默认'random'
+        :param task_type: 仅未指定 SID 时使用
+        :return: 含任务 ID 和各 SID 投递结果的字典
         """
         worker_sid = self.sid
         return self.add_task_node(worker_name, payload, worker_sid, task_id, task_type)
@@ -150,8 +152,9 @@ class WorkerBase(ScheduledWorker):
         :param delay_ts: 从提交到触发的延迟秒数
         :param who: 创建者标识
         :param worker_sid: worker实例ID，可选
-        :param task_type: 任务类型，默认'random'
-        :return: 生成的 master task_id
+        :param task_type: 未指定 SID 时使用 random 或 broadcast
+        :param offline_policy: 无在线实例时采用 skip、queue 或 latest
+        :return: 管理请求 ID
         """
         return self.zk_client.create_delay_job_node(job_id, worker_name, payload, delay_ts, who, worker_sid, task_type, offline_policy)
 
@@ -178,8 +181,9 @@ class WorkerBase(ScheduledWorker):
         :param start_date_ts: 任务开始时间（秒级时间戳），可选
         :param end_date_ts: 任务结束时间（秒级时间戳），可选
         :param worker_sid: worker实例ID，可选
-        :param task_type: 任务类型，默认'random'
-        :return: 生成的 master task_id
+        :param task_type: 未指定 SID 时使用 random 或 broadcast
+        :param offline_policy: 无在线实例时采用 skip、queue 或 latest
+        :return: 管理请求 ID
         """
         return self.zk_client.create_cron_job_node(job_id, worker_name, payload, cron, who, start_date_ts, end_date_ts, worker_sid, task_type, offline_policy)
 
@@ -214,8 +218,9 @@ class WorkerBase(ScheduledWorker):
         :param start_date_ts: 任务开始时间（秒级时间戳），可选
         :param end_date_ts: 任务结束时间（秒级时间戳），可选
         :param worker_sid: worker实例ID，可选
-        :param task_type: 任务类型，默认'random'
-        :return: 生成的 master task_id
+        :param task_type: 未指定 SID 时使用 random 或 broadcast
+        :param offline_policy: 无在线实例时采用 skip、queue 或 latest
+        :return: 管理请求 ID
         """
         return self.zk_client.create_interval_job_node(job_id, worker_name, payload, who, weeks, days, hours, minutes, seconds, start_date_ts, end_date_ts, worker_sid, task_type, offline_policy)
 
@@ -224,7 +229,7 @@ class WorkerBase(ScheduledWorker):
         创建移除任务节点
         :param job_id: 作业ID
         :param who: 创建者标识
-        :return: 生成的 master task_id
+        :return: 管理请求 ID
         """
         return self.zk_client.create_remove_job_node(job_id, who)
 
@@ -235,7 +240,7 @@ class WorkerBase(ScheduledWorker):
         :param worker_sid: worker实例ID
         :param task_id: 任务ID
         :param who: 创建者标识
-        :return: 生成的 master task_id
+        :return: 管理请求 ID
         """
         return self.zk_client.delete_client_task(worker_name, worker_sid, task_id, who)
 
@@ -246,7 +251,7 @@ class WorkerBase(ScheduledWorker):
         :param task_id: 要删除的任务ID
         :param hour: 执行小时（0-23）
         :param minute: 执行分钟（0-59）
-        :return: 生成的 master task_id
+        :return: 管理请求 ID
         """
         # 获取当前交易日作为任务标识
         trading_day = datetime.datetime.now().strftime("%Y%m%d")
