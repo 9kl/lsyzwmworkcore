@@ -1,7 +1,21 @@
 """Worker lifecycle shared by independent storage adapters."""
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from threading import Lock
 from typing import Optional
+
+
+@dataclass
+class _Execution:
+    worker: object
+    key: str
+    snapshot: object
+    acknowledged: Optional[bool] = None
+
+
+_current = ContextVar("workcore_execution", default=None)
 
 
 class WorkerWatchError(RuntimeError):
@@ -9,9 +23,9 @@ class WorkerWatchError(RuntimeError):
 
 
 class TaskDeleteError(RuntimeError):
-    def __init__(self, generation, cause):
+    def __init__(self, receipt, cause):
         super().__init__(str(cause))
-        self.generation = generation
+        self.receipt = receipt
 
 
 class RetryTask(RuntimeError):
@@ -73,23 +87,52 @@ class ScheduledWorker(ABC):
         """Publish this worker as online."""
 
     @abstractmethod
-    def task_generation(self, task_id: str) -> Optional[int]:
-        """Return an immutable creation ID, or None when the task is absent."""
+    def load_task(self, task_id: str):
+        """Read payload and immutable receipt together, or return None when absent."""
 
     @abstractmethod
+    def delete_if_current(self, task_id: str, receipt) -> bool:
+        """Atomically consume this delivery. Return False for a replacement."""
+
+    @contextmanager
+    def execution(self, task_id):
+        try:
+            snapshot = self.load_task(task_id)
+        except Exception as exc:
+            raise RetryTask(str(exc)) from exc
+        attempt = _Execution(self, task_id, snapshot)
+        token = _current.set(attempt)
+        try:
+            yield attempt
+        finally:
+            _current.reset(token)
+
+    def current_snapshot(self, task_id):
+        attempt = _current.get()
+        if attempt is not None and attempt.worker is self and attempt.key == task_id:
+            return attempt.snapshot
+        return None
+
     def delete_task_node(self, task_id: str):
-        """Remove a task. An absent task is already acknowledged."""
+        """只允许在当前任务的执行上下文内确认删除。"""
+        snapshot = self.current_snapshot(task_id)
+        if snapshot is None:
+            raise RuntimeError("未领取该任务，拒绝按 ID 删除")
+        attempt = _current.get()
+        if attempt.acknowledged is None:
+            attempt.acknowledged = self._acknowledge(task_id, snapshot.receipt)
+        return attempt.acknowledged
 
     def on_task_started(self, task_id: str) -> None:
         """任务开始钩子，在业务线程中执行。"""
 
     def on_task_completed(self, task_id: str) -> None:
         """默认删除成功任务。"""
-        self._acknowledge(task_id)
+        self.delete_task_node(task_id)
 
     def on_task_failed(self, task_id: str, exception: Exception) -> None:
         """默认删除失败任务。子类可以重写此方法以保留任务。"""
-        self._acknowledge(task_id)
+        self.delete_task_node(task_id)
 
     @abstractmethod
     def process_task(self, task_id: str) -> None:
@@ -100,16 +143,8 @@ class ScheduledWorker(ABC):
         """
         pass
 
-    def _acknowledge(self, task_id: str, generation=None) -> bool:
-        """Return False when a new task has replaced the original ID."""
+    def _acknowledge(self, task_id, receipt):
         try:
-            current = self.task_generation(task_id)
-            if current is None:
-                return True
-            if generation is not None and current != generation:
-                return False
-            generation = current
-            self.delete_task_node(task_id)
+            return self.delete_if_current(task_id, receipt)
         except Exception as exc:
-            raise TaskDeleteError(generation, exc) from exc
-        return True
+            raise TaskDeleteError(receipt, exc) from exc

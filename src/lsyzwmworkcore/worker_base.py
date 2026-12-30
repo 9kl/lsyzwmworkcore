@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import datetime
+import json
 import random
 import time
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Optional, Union, Dict
 
+from lsyzwm_master_sdk import LsyzwmZooError
+
+from .delivery import Snapshot
 from .scheduled_worker import ScheduledWorker
 
 if TYPE_CHECKING:
@@ -50,25 +54,35 @@ class WorkerBase(ScheduledWorker):
         :param as_json: 是否解析为JSON对象，默认为False
         :return: 任务节点数据(字符串或字典)，如果节点不存在则返回None
         """
-        return self.zk_client.get_worker_instance_task(self.worker_name, self.sid, task_id, as_json=as_json)
+        snapshot = self.current_snapshot(task_id)
+        if snapshot is None:
+            return self.zk_client.get_worker_instance_task(self.worker_name, self.sid, task_id, as_json=as_json)
+        if not snapshot.data:
+            return None
+        try:
+            value = snapshot.data.decode("utf-8")
+            if not as_json:
+                return value
+            result = json.loads(value)
+        except ValueError as exc:
+            raise LsyzwmZooError(message=f"任务数据解析失败: {snapshot.receipt.path}", code=-2011) from exc
+        if isinstance(result, dict):
+            result["_ctime"] = snapshot.ctime
+        return result
 
-    def task_generation(self, task_id: str) -> Optional[int]:
+    def load_task(self, task_id):
         if not self.zk_client.is_connected():
             raise ConnectionError("ZooKeeper 未连接")
-        path = f"{self.zk_client.TASKS_PATH}/{self.worker_id}/{task_id}"
-        stat = self.zk_client.zk.exists(path)
-        return stat.czxid if stat is not None else None
+        return Snapshot.read(self.zk_client.zk, f"{self.zk_client.TASKS_PATH}/{self.worker_id}/{task_id}")
 
-    def delete_task_node(self, task_id: str) -> None:
-        """
-        删除任务节点
-        :param task_id: 任务ID
-        """
-        self.zk_client.remove_worker_instance_task(self.worker_name, self.sid, task_id)
+    def delete_if_current(self, task_id, receipt):
+        if not self.zk_client.is_connected():
+            raise ConnectionError("ZooKeeper 未连接")
+        return receipt.acknowledge(self.zk_client.zk)
 
     def add_task_node(
         self, worker_name: str, payload: Optional[Union[str, Dict]] = None, worker_sid: Optional[int] = None, task_id: Optional[str] = None, task_type: str = "random"
-    ) -> None:
+    ) -> Dict:
         """
         添加任务节点
         :param worker_name: 目标worker名称
@@ -80,9 +94,9 @@ class WorkerBase(ScheduledWorker):
         if task_id is None:
             task_id = self.generate_task_id()
 
-        self.zk_client.add_task_node(worker_name, task_id, payload, worker_sid, task_type)
+        return self.zk_client.add_task_node(worker_name, task_id, payload, worker_sid, task_type)
 
-    def add_self_task_node(self, worker_name: str, payload: Optional[Union[str, Dict]] = None, task_id: Optional[str] = None, task_type: str = "random") -> None:
+    def add_self_task_node(self, worker_name: str, payload: Optional[Union[str, Dict]] = None, task_id: Optional[str] = None, task_type: str = "random") -> Dict:
         """
         添加自身任务节点
         :param worker_name: 目标worker名称
@@ -91,7 +105,7 @@ class WorkerBase(ScheduledWorker):
         :param task_type: 任务类型，默认'random'
         """
         worker_sid = self.sid
-        self.add_task_node(worker_name, payload, worker_sid, task_id, task_type)
+        return self.add_task_node(worker_name, payload, worker_sid, task_id, task_type)
 
     def get_worker_cache_value(self, cache_id: str, as_json: bool = False) -> Optional[Union[str, Dict]]:
         """
@@ -127,7 +141,7 @@ class WorkerBase(ScheduledWorker):
         """
         self.zk_client.set_worker_instance_cache_value(self.worker_name, self.sid, cache_id, payload)
 
-    def create_delay_job_node(self, job_id: str, worker_name: str, payload: Dict, delay_ts: int, who: str, worker_sid: Optional[int] = None, task_type: str = "random"):
+    def create_delay_job_node(self, job_id: str, worker_name: str, payload: Dict, delay_ts: int, who: str, worker_sid: Optional[int] = None, task_type: str = "random", offline_policy: str = "queue"):
         """
         创建延时任务节点
         :param job_id: 任务ID
@@ -139,7 +153,7 @@ class WorkerBase(ScheduledWorker):
         :param task_type: 任务类型，默认'random'
         :return: 生成的 master task_id
         """
-        return self.zk_client.create_delay_job_node(job_id, worker_name, payload, delay_ts, who, worker_sid, task_type)
+        return self.zk_client.create_delay_job_node(job_id, worker_name, payload, delay_ts, who, worker_sid, task_type, offline_policy)
 
     def create_cron_job_node(
         self,
@@ -152,6 +166,7 @@ class WorkerBase(ScheduledWorker):
         end_date_ts: Optional[int] = None,
         worker_sid: Optional[int] = None,
         task_type: str = "random",
+        offline_policy: str = "skip",
     ):
         """
         创建Cron定时任务节点
@@ -166,7 +181,7 @@ class WorkerBase(ScheduledWorker):
         :param task_type: 任务类型，默认'random'
         :return: 生成的 master task_id
         """
-        return self.zk_client.create_cron_job_node(job_id, worker_name, payload, cron, who, start_date_ts, end_date_ts, worker_sid, task_type)
+        return self.zk_client.create_cron_job_node(job_id, worker_name, payload, cron, who, start_date_ts, end_date_ts, worker_sid, task_type, offline_policy)
 
     def create_interval_job_node(
         self,
@@ -183,6 +198,7 @@ class WorkerBase(ScheduledWorker):
         end_date_ts: Optional[int] = None,
         worker_sid: Optional[int] = None,
         task_type: str = "random",
+        offline_policy: str = "skip",
     ):
         """
         创建间隔任务节点
@@ -201,7 +217,7 @@ class WorkerBase(ScheduledWorker):
         :param task_type: 任务类型，默认'random'
         :return: 生成的 master task_id
         """
-        return self.zk_client.create_interval_job_node(job_id, worker_name, payload, who, weeks, days, hours, minutes, seconds, start_date_ts, end_date_ts, worker_sid, task_type)
+        return self.zk_client.create_interval_job_node(job_id, worker_name, payload, who, weeks, days, hours, minutes, seconds, start_date_ts, end_date_ts, worker_sid, task_type, offline_policy)
 
     def create_remove_job_node(self, job_id: str, who: str):
         """

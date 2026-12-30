@@ -21,7 +21,7 @@ def _positive(value, name):
 
 @dataclass
 class _Retry:
-    generation: Optional[int]
+    receipt: object
     delay: int
     execute: bool = False
     timer: object = None
@@ -39,12 +39,14 @@ class _Queue:
     pending: OrderedDict = field(default_factory=OrderedDict)
     running: Set[str] = field(default_factory=set)
     finishing: Set[str] = field(default_factory=set)
+    changed: Set[str] = field(default_factory=set)
     retries: Dict[str, _Retry] = field(default_factory=dict)
     ready: OrderedDict = field(default_factory=OrderedDict)
     enabled: bool = True
 
     def update(self, ids):
         current = set(ids)
+        self.changed.update(current.intersection(self.running | self.finishing))
         for key in self.known - current:
             self.pending.pop(key, None)
             self.ready.pop(key, None)
@@ -176,19 +178,23 @@ class TaskScheduler:
     def _execute(self, queue, key, retry):
         worker = queue.worker
         if retry and not retry.execute:
-            return worker._acknowledge(key, retry.generation)
-        try:
-            worker.on_task_started(key)
-            worker.process_task(key)
-        except RetryTask:
-            raise
-        except Exception as exc:
-            log.exception("[%s] 任务执行失败 %s", worker.worker_id, key)
-            self._reactor.callFromThread(self._finishing, queue, key)
-            worker.on_task_failed(key, exc)
-        else:
-            self._reactor.callFromThread(self._finishing, queue, key)
-            worker.on_task_completed(key)
+            return worker._acknowledge(key, retry.receipt)
+        with worker.execution(key) as attempt:
+            if attempt.snapshot is None:
+                return True
+            try:
+                worker.on_task_started(key)
+                worker.process_task(key)
+            except (RetryTask, TaskDeleteError):
+                raise
+            except Exception as exc:
+                log.exception("[%s] 任务执行失败 %s", worker.worker_id, key)
+                self._reactor.callFromThread(self._finishing, queue, key)
+                worker.on_task_failed(key, exc)
+            else:
+                self._reactor.callFromThread(self._finishing, queue, key)
+                worker.on_task_completed(key)
+            return attempt.acknowledged
 
     def _finishing(self, queue, key):
         queue.running.remove(key)
@@ -202,13 +208,15 @@ class TaskScheduler:
         queue.running.discard(key)
         queue.finishing.discard(key)
         self._active -= 1
+        changed = key in queue.changed
+        queue.changed.discard(key)
         # A removal followed by a new snapshot already put the replacement in pending.
         current = key in queue.known and key not in queue.pending
         if isinstance(result, Failure) and result.check(TaskDeleteError, RetryTask):
             if current:
                 delay = min(30, retry.delay * 2) if retry else 1
                 execute = bool(result.check(RetryTask))
-                ack = _Retry(None if execute else result.value.generation, delay, execute)
+                ack = _Retry(None if execute else result.value.receipt, delay, execute)
                 queue.retries[key] = ack
                 if self._stopped is None:
                     ack.timer = self._reactor.callLater(delay, self._retry_ready, queue, key)
@@ -216,6 +224,12 @@ class TaskScheduler:
                                 "执行" if execute else "删除", key, delay, result.value)
         elif isinstance(result, Failure):
             log.error("[%s] 任务收尾失败 %s: %s", queue.worker.worker_id, key, result.getTraceback())
+        elif result is True and current:
+            # 确认与回调之间可能已经收到同名新节点的快照。重读时若节点已消失会直接返回。
+            if changed:
+                queue.pending[key] = None
+            else:
+                queue.known.discard(key)
         elif result is False and current:
             # ChildrenWatch may coalesce a delete and a recreate into one snapshot.
             queue.pending[key] = None
@@ -239,7 +253,7 @@ class TaskScheduler:
             for key, retry in queue.retries.items():
                 retry.cancel()
                 if not retry.execute:
-                    remaining.append((queue.worker, key, retry.generation))
+                    remaining.append((queue.worker, key, retry.receipt))
         self._queues.clear()
         self._rotation.clear()
         if self._started:
@@ -252,9 +266,9 @@ class TaskScheduler:
             if paused and remaining:
                 log.warning("ZooKeeper 未连接，停机时仍有 %s 个任务未确认删除", len(remaining))
                 return
-            for worker, key, generation in remaining:
+            for worker, key, receipt in remaining:
                 try:
-                    worker._acknowledge(key, generation)
+                    worker._acknowledge(key, receipt)
                 except TaskDeleteError as exc:
                     log.error("[%s] 停机时删除任务 %s 失败: %s", worker.worker_id, key, exc)
         finally:

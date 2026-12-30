@@ -56,6 +56,8 @@ class Worker(WorkerBase):
         self.worker_name = name
         super().__init__(1, Mock())
         self.calls = []
+        self.load_task = Mock(side_effect=lambda key: Mock(receipt=key))
+        self.delete_if_current = Mock(return_value=True)
 
     def process_task(self, task_id):
         self.calls.append(task_id)
@@ -67,7 +69,7 @@ class Scheduling(unittest.TestCase):
         a = Worker()
         a.process_task = Mock(side_effect=[RetryTask("read failed"), None])
         a.on_task_failed = Mock()
-        delete = a.zk_client.remove_worker_instance_task
+        delete = a.delete_if_current
         delete.side_effect = [OSError("delete failed"), None]
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1"])
@@ -91,7 +93,7 @@ class Scheduling(unittest.TestCase):
             s.clock.until(lambda: s.stats()["a-1"]["retrying"] == 1)
         self.assertTrue(s.stop().called)
         self.assertFalse(s.clock.getDelayedCalls())
-        a.zk_client.remove_worker_instance_task.assert_not_called()
+        a.delete_if_current.assert_not_called()
 
     def test_limits_and_validation(self):
         s = TaskScheduler(default_concurrency=2, workers={"a": {"max_concurrency": 3}})
@@ -174,7 +176,7 @@ class Scheduling(unittest.TestCase):
         a.on_task_failed.assert_called_once()
         self.assertIsInstance(a.on_task_failed.call_args.args[1], ValueError)
         self.assertEqual(a.process_task.call_count, 3)
-        a.zk_client.remove_worker_instance_task.assert_not_called()
+        a.delete_if_current.assert_not_called()
 
     def test_default_failure_deletes_only_failed_task(self):
         s = scheduler_for(self)
@@ -188,14 +190,14 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(s.stats()[a.worker_id]["pending"], 1)
         with self.assertLogs("lsyzwm_work_core", "ERROR"):
             s.set_enabled(a.worker_id, True)
-            s.clock.until(lambda: a.zk_client.remove_worker_instance_task.called)
-        a.zk_client.remove_worker_instance_task.assert_called_once_with("a", 1, "t1")
+            s.clock.until(lambda: a.delete_if_current.called)
+        a.delete_if_current.assert_called_once_with("t1", "t1")
 
     def test_delete_backoff_releases_capacity_and_never_replays_hooks(self):
         s = scheduler_for(self, max_workers=1)
         a = Worker()
         a.on_task_completed = Mock(wraps=a.on_task_completed)
-        delete = a.zk_client.remove_worker_instance_task
+        delete = a.delete_if_current
         delete.side_effect = [OSError("lost"), None, OSError("lost"), None]
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1", "2"])
@@ -220,7 +222,7 @@ class Scheduling(unittest.TestCase):
         a = Worker()
         a.process_task = Mock(side_effect=ValueError("failed"))
         a.on_task_failed = Mock(wraps=a.on_task_failed)
-        delete = a.zk_client.remove_worker_instance_task
+        delete = a.delete_if_current
         delete.side_effect = [OSError(), None]
         with self.assertLogs("lsyzwm_work_core", "ERROR"):
             s.notify(a, ["1"])
@@ -237,9 +239,9 @@ class Scheduling(unittest.TestCase):
     def test_disappearance_cancels_delete_and_coalesced_replacement_runs_as_new_task(self):
         s = scheduler_for(self)
         a = Worker()
-        delete = a.zk_client.remove_worker_instance_task
-        delete.side_effect = [OSError(), OSError(), None]
-        a.zk_client.zk.exists.side_effect = [Mock(czxid=n) for n in (10, 20, 30, 30)]
+        delete = a.delete_if_current
+        delete.side_effect = [OSError(), OSError(), False, True]
+        a.load_task.side_effect = [Mock(receipt=n) for n in (10, 20, 30)]
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1", "2"])
             s.start()
@@ -248,14 +250,14 @@ class Scheduling(unittest.TestCase):
         s.clock.pump_messages()
         self.assertEqual(s.stats()["a-1"]["retrying"], 1)
         s.clock.advance(1)
-        s.clock.until(lambda: delete.call_count == 3 and not s._active)
+        s.clock.until(lambda: delete.call_count == 4 and not s._active)
         self.assertEqual(a.calls, ["1", "2", "2"])
-        self.assertEqual([call.args[-1] for call in delete.call_args_list], ["1", "2", "2"])
+        self.assertEqual([call.args[-1] for call in delete.call_args_list], [10, 20, 20, 30])
 
     def test_shutdown_flushes_once_without_waiting_for_backoff(self):
         s = scheduler_for(self)
         a = Worker()
-        delete = a.zk_client.remove_worker_instance_task
+        delete = a.delete_if_current
         delete.side_effect = [OSError(), None]
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1"])
@@ -269,7 +271,7 @@ class Scheduling(unittest.TestCase):
     def test_disconnected_at_completion_never_blocks_shutdown(self):
         s = scheduler_for(self)
         a = Worker()
-        a.zk_client.is_connected.return_value = False
+        a.delete_if_current.side_effect = ConnectionError("disconnected")
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1"])
             s.start()
@@ -277,24 +279,38 @@ class Scheduling(unittest.TestCase):
             s.pause()
             self.assertTrue(s.stop().called)
         self.assertFalse(s.clock.getDelayedCalls())
-        a.zk_client.zk.exists.assert_not_called()
-        a.zk_client.remove_worker_instance_task.assert_not_called()
+        a.delete_if_current.assert_called_once_with("1", "1")
+        self.assertEqual(a.calls, ["1"])
+
+    def test_failed_snapshot_read_retries_before_hooks(self):
+        s = scheduler_for(self)
+        a = Worker()
+        a.load_task.side_effect = [ConnectionError(), Mock(receipt=12)]
+        a.on_task_started = Mock()
+        with self.assertLogs("lsyzwm_work_core", "WARNING"):
+            s.notify(a, ["1"])
+            s.start()
+            s.clock.until(lambda: s.stats()["a-1"]["retrying"] == 1)
+        a.on_task_started.assert_not_called()
+        a.delete_if_current.assert_not_called()
+        s.clock.advance(1)
+        s.clock.until(lambda: not s._active)
+        a.delete_if_current.assert_called_once_with("1", 12)
         self.assertEqual(a.calls, ["1"])
 
     def test_missing_node_is_acknowledged_when_delete_response_was_lost(self):
         s = scheduler_for(self)
         a = Worker()
-        a.zk_client.zk.exists.side_effect = [Mock(czxid=5), None]
-        delete = a.zk_client.remove_worker_instance_task
-        delete.side_effect = OSError("response lost")
+        delete = a.delete_if_current
+        delete.side_effect = [OSError("response lost"), True]
         with self.assertLogs("lsyzwm_work_core", "WARNING"):
             s.notify(a, ["1"])
             s.start()
             s.clock.until(lambda: s.stats()["a-1"]["retrying"] == 1)
         s.pause()
         s.resume()
-        s.clock.until(lambda: a.zk_client.zk.exists.call_count == 2 and not s._active)
+        s.clock.until(lambda: delete.call_count == 2 and not s._active)
         self.assertEqual(s.stats()["a-1"]["retrying"], 0)
         self.assertFalse(s.clock.getDelayedCalls())
-        self.assertEqual(delete.call_count, 1)
+        self.assertEqual(delete.call_count, 2)
         self.assertEqual(a.calls, ["1"])

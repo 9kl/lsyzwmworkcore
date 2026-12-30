@@ -24,7 +24,7 @@ class SampleWorker(WorkerBase):
 class WorkerIntegration(unittest.TestCase):
     def setUp(self):
         self.client = MasterZooClient(zk_hosts="127.0.0.1:2181")
-        self.client.zk = Mock(connected=True)
+        self.client.zk = Mock(connected=True, client_id=(10, b""))
         self.worker = SampleWorker(sid=2, zk_client=self.client)
 
     def test_registration_and_watch(self):
@@ -38,13 +38,19 @@ class WorkerIntegration(unittest.TestCase):
             zk, path, callback = watch.call_args.args
             self.assertIs(zk, self.client.zk)
             self.assertEqual(path, "/lsyzwm/tasks/inventory-2")
-            self.client.zk.get.return_value = b'{"count":5}', Mock(ctime=123)
+            stat = Mock(ctime=123, czxid=42, version=0)
+            self.client.zk.get.return_value = b'{"count":5}', stat
+            self.client.zk.exists.return_value = stat
+            txn = self.client.zk.transaction.return_value
+            txn.commit.return_value = [True, True]
             callback(["task-1"])
             callback(["task-1"])
             scheduler.start()
-            scheduler.clock.until(lambda: self.client.zk.delete.called)
+            scheduler.clock.until(lambda: txn.commit.called)
             self.assertEqual(self.worker.last_task, {"count": 5, "_ctime": 123})
-            self.client.zk.delete.assert_called_once_with("/lsyzwm/tasks/inventory-2/task-1", recursive=True)
+            txn.delete.assert_called_with("/lsyzwm/tasks/inventory-2/task-1", version=0)
+            self.assertEqual(txn.delete.call_count, 2)
+            self.client.zk.delete.assert_not_called()
 
     def test_instance_task_and_cache_scope(self):
         self.worker.add_self_task_node("inventory", {"id": 5}, task_id="t1")
@@ -63,6 +69,7 @@ class WorkerIntegration(unittest.TestCase):
                 call = self.client.zk.create.call_args
                 self.assertEqual(call.args[0], f"/lsyzwm/master_tasks/master_job_{kind}/{request_id}")
                 body = json.loads(call.kwargs["value"])
+                self.assertEqual(body["offline_policy"], "queue" if kind == "delay" else "skip")
                 for key, value in {**args, **options}.items():
                     self.assertEqual(body[key], value)
         request_id = self.worker.create_remove_job_node("j1", self.worker.worker_id)
@@ -158,7 +165,7 @@ class RestrictedChrootIntegration(unittest.TestCase):
             rejected.notify.assert_not_called()
 
             with patch.object(worker, "process_task", wraps=worker.process_task) as process:
-                with patch.object(client.zk, "delete", side_effect=ConnectionLoss), \
+                with patch.object(client.zk, "transaction", side_effect=ConnectionLoss), \
                         self.assertLogs("lsyzwm_work_core", "WARNING"):
                     scheduler.start()
                     scheduler.clock.until(lambda: scheduler.stats()[worker.worker_id]["retrying"] == 1)
