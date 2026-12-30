@@ -33,9 +33,8 @@ with MasterZooClient(
     auth_data=("digest", "username:password"),
 ) as zk:
     worker = InventoryWorker(sid=1, zk_client=zk)
-    worker.register()
     scheduler = TaskScheduler(max_workers=10, default_concurrency=1)
-    worker.watch_tasks(scheduler)
+    worker.start(scheduler)
     reactor.callWhenRunning(scheduler.start)
     reactor.addSystemEventTrigger("before", "shutdown", scheduler.stop)
     reactor.run()
@@ -44,6 +43,7 @@ with MasterZooClient(
 - **连接路径**　SDK 自动追加 `/lsyzwm`。Master 的 `zoo_conf.root` 为 `/alpha/lsyzwm` 时，连接串以 `/alpha` 结尾。使用默认根路径时，只填写主机和端口。
 - **身份认证**　`auth_data` 使用 Worker 的 ZooKeeper 凭据。SDK 在检查 chroot 前发送凭据，重连时自动重新认证。允许匿名访问时可省略该参数。
 - **实例与连接**　同一 Worker 的在线实例应使用不同的 `sid`。监听期间需保持连接。应用已运行 Twisted reactor 时，复用现有事件循环并在退出时关闭客户端。
+- **启动顺序**　`worker.start(scheduler)` 收到任务目录的首份快照后才注册在线实例，注册成功后提交最新快照。监听未就绪时抛出 `WorkerWatchError`。注册失败时不派发任务；若无法确定注册结果，应关闭当前 ZooKeeper 会话以释放临时节点。
 
 ## 任务处理
 
@@ -59,7 +59,7 @@ scheduler = TaskScheduler(
 
 - 全局线程数由 `max_workers` 限制。每个 Worker 的并发上限依次取配置中的 `workers`、类属性 `max_concurrency`、全局 `default_concurrency`，均为正整数。默认串行。
 - 调度器按轮询分配空闲名额。业务和钩子都在专用线程池同步执行，收尾完成后才归还名额。开启并发的 Worker 应保证实例成员可安全地跨线程使用。
-- 在 reactor 线程调用 `pause()`、`resume()` 暂停或恢复派发，调用 `stats()` 查看各实例的 pending、running 和 finishing 数量。ZooKeeper 连接暂时挂起时应暂停派发，恢复后继续。
+- 在 reactor 线程调用 `pause()`、`resume()` 暂停或恢复派发，调用 `stats()` 查看各实例等待执行（pending）、执行中（running）、收尾中（finishing）和等待重试（retrying）的任务数。ZooKeeper 连接暂时挂起时应暂停派发，恢复后继续。
 - 停机时先等待 `stop()` 返回的 Deferred 完成，再关闭 ZooKeeper。未派发任务保留在原目录，不会被删除。
 
 | 方法 | 默认行为 |
@@ -69,7 +69,25 @@ scheduler = TaskScheduler(
 | `on_task_completed(task_id)` | 成功后删除任务节点 |
 | `on_task_failed(task_id, exception)` | 开始钩子或业务抛出异常后删除任务节点 |
 
-可重写失败钩子保留节点。保留的任务不会被同一份目录快照重复调度。收尾异常会记录日志，不会再次调用失败钩子。
+可重写失败钩子保留节点。保留的任务不会被同一份目录快照重复调度。
+
+默认钩子删除节点失败时，调度器按 1、2、4、8、16、30 秒的间隔重试，之后每 30 秒重试一次。等待期间释放并发名额。重试只执行节点确认与删除，不重复调用业务方法或钩子。节点已消失时停止重试。重连后立即安排重试，正常停机时在连接可用的情况下再尝试一次。
+
+重试状态保存在进程内。若进程在删除成功前退出，仍存在的任务可能在重启后重新执行。应为每次投递分配唯一任务 ID，并确保业务操作具备幂等性。
+
+## 自定义调度适配
+
+使用 Master SDK 的业务 Worker 继承 `WorkerBase`。需要接入其他存储客户端时，继承 `ScheduledWorker`，提供实例标识 `worker_id`、名称 `worker_name`，实现以下方法。
+
+| 方法 | 职责 |
+| --- | --- |
+| `watch_tasks(callback)` | 订阅完整任务 ID 列表，返回前同步交付首份快照，空列表也有效 |
+| `register()` | 发布在线状态 |
+| `process_task(task_id)` | 同步执行一条任务 |
+| `task_generation(task_id)` | 返回节点创建标识，节点不存在时返回 `None`，读取错误时抛出异常 |
+| `delete_task_node(task_id)` | 删除任务，节点已不存在时视为成功 |
+
+只有可安全重复执行的操作才应在临时故障时抛出 `RetryTask`。调度器会保留任务并在退避后重新执行。普通业务异常仍交给 `on_task_failed` 处理。删除确认失败只重试删除，停机时不会重新执行待重试的业务。
 
 ## 任务分发与调度
 
@@ -106,7 +124,7 @@ state = self.get_worker_instance_cache_value("state", as_json=True)
 
 ## 管理器与监听器
 
-- `worker_manager.register_worker_class(cls)` 无参实例化 Worker，子类需自行提供 `sid` 和已连接的客户端。通过 `worker_manager.get_worker(name)` 获取实例，再调用 `register()` 和 `watch_tasks(scheduler)`。
+- `worker_manager.register_worker_class(cls)` 无参实例化 Worker，子类需自行提供 `sid` 和已连接的客户端。通过 `worker_manager.get_worker(name)` 获取实例，再调用 `start(scheduler)`。
 - `ListenerBase` 用于独立的常驻监听线程。子类实现 `listener_name`、`_run()` 和 `_cleanup()`。使用 `listener_manager.start_listener(listener)` 启动，应用退出时调用 `listener_manager.stop_all()`。
 
 ## License

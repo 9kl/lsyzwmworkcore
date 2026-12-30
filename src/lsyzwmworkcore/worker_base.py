@@ -1,21 +1,18 @@
+from __future__ import annotations
+
 import datetime
 import random
 import time
-from functools import partial
+from abc import abstractmethod
 from typing import TYPE_CHECKING, Optional, Union, Dict
-from abc import ABC, abstractmethod
 
-from lsyzwm_master_sdk import MasterZooClient
-
-from kazoo.recipe.watchers import ChildrenWatch
+from .scheduled_worker import ScheduledWorker
 
 if TYPE_CHECKING:
-    from .task_scheduler import TaskScheduler
+    from lsyzwm_master_sdk import MasterZooClient
 
 
-class WorkerBase(ABC):
-    max_concurrency: Optional[int] = None
-
+class WorkerBase(ScheduledWorker):
     def __init__(self, sid: int, zk_client: MasterZooClient) -> None:
         """
         初始化Worker基类
@@ -34,40 +31,17 @@ class WorkerBase(ABC):
         """子类必须实现此属性，返回 worker 名称"""
         pass
 
-    def on_task_started(self, task_id: str) -> None:
-        """任务开始钩子，在业务线程中执行。"""
-
-    def on_task_completed(self, task_id: str) -> None:
-        """默认删除成功任务。"""
-        self.delete_task_node(task_id)
-
-    def on_task_failed(self, task_id: str, exception: Exception) -> None:
-        """默认删除失败任务。子类可以重写此方法以保留任务。"""
-        self.delete_task_node(task_id)
-
-    @abstractmethod
-    def process_task(self, task_id: str) -> None:
-        """
-        处理单个任务（子类必须实现）。
-
-        :param task_id: 任务ID
-        """
-        pass
-
     def generate_task_id(self) -> str:
         """生成唯一任务ID，格式: {时间戳}_{worker_name}_{sid}_{随机数}"""
         timestamp = int(time.time() * 1000)  # 毫秒级时间戳
         rand_suffix = random.randint(1000, 9999)
         return f"{timestamp}_{self.worker_name}_{self.sid}_{rand_suffix}"
 
-    def register(self) -> None:
-        """注册 worker 实例（创建临时节点）"""
-        self.zk_client.register_worker(self.worker_name, self.sid)
+    def watch_tasks(self, callback):
+        return self.zk_client.watch_worker_tasks(self.worker_name, self.sid, callback)
 
-    def watch_tasks(self, scheduler: "TaskScheduler") -> ChildrenWatch:
-        """注册任务目录监听，回调仅向进程共用的调度器传递快照。"""
-        scheduler.limit_for(self)
-        return self.zk_client.watch_worker_tasks(self.worker_name, self.sid, partial(scheduler.notify, self))
+    def register(self):
+        self.zk_client.register_worker(self.worker_name, self.sid)
 
     def get_task_value(self, task_id: str, as_json: bool = False) -> Optional[Union[str, Dict]]:
         """
@@ -77,6 +51,13 @@ class WorkerBase(ABC):
         :return: 任务节点数据(字符串或字典)，如果节点不存在则返回None
         """
         return self.zk_client.get_worker_instance_task(self.worker_name, self.sid, task_id, as_json=as_json)
+
+    def task_generation(self, task_id: str) -> Optional[int]:
+        if not self.zk_client.is_connected():
+            raise ConnectionError("ZooKeeper 未连接")
+        path = f"{self.zk_client.TASKS_PATH}/{self.worker_id}/{task_id}"
+        stat = self.zk_client.zk.exists(path)
+        return stat.czxid if stat is not None else None
 
     def delete_task_node(self, task_id: str) -> None:
         """

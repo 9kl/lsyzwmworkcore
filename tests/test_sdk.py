@@ -8,10 +8,10 @@ from test_scheduler import scheduler_for
 from unittest.mock import Mock, patch
 
 from kazoo.client import KazooClient
-from kazoo.exceptions import NoAuthError
+from kazoo.exceptions import ConnectionLoss, NoAuthError
 from kazoo.security import make_digest_acl
-from lsyzwm_master_sdk import LsyzwmZooError, MasterZooClient
-from lsyzwmworkcore import ListenerBase, WorkerBase, listener_manager
+from lsyzwm_master_sdk import LsyzwmZooError, LsyzwmZooNodeExistsError, MasterZooClient
+from lsyzwmworkcore import ListenerBase, WorkerBase, WorkerWatchError, listener_manager
 
 
 class SampleWorker(WorkerBase):
@@ -28,13 +28,13 @@ class WorkerIntegration(unittest.TestCase):
         self.worker = SampleWorker(sid=2, zk_client=self.client)
 
     def test_registration_and_watch(self):
-        self.worker.register()
-        args, kwargs = self.client.zk.create.call_args
-        self.assertEqual(args[0], "/lsyzwm/workers/inventory-2")
-        self.assertTrue(kwargs["ephemeral"])
         with patch("lsyzwm_master_sdk.zoo_client.ChildrenWatch") as watch:
+            watch.side_effect = lambda zk, path, callback: callback([])
             scheduler = scheduler_for(self)
-            self.worker.watch_tasks(scheduler)
+            self.worker.start(scheduler)
+            args, kwargs = self.client.zk.create.call_args
+            self.assertEqual(args[0], "/lsyzwm/workers/inventory-2")
+            self.assertTrue(kwargs["ephemeral"])
             zk, path, callback = watch.call_args.args
             self.assertIs(zk, self.client.zk)
             self.assertEqual(path, "/lsyzwm/tasks/inventory-2")
@@ -68,6 +68,40 @@ class WorkerIntegration(unittest.TestCase):
         request_id = self.worker.create_remove_job_node("j1", self.worker.worker_id)
         self.assertEqual(self.client.zk.create.call_args.args[0], f"/lsyzwm/master_tasks/master_job_remove/{request_id}")
 
+    def test_no_registration_without_initial_snapshot(self):
+        scheduler = Mock()
+        for failure in (None, RuntimeError("watch failed")):
+            with self.subTest(failure=failure), patch.object(self.client, "watch_worker_tasks", side_effect=failure) as watch:
+                with self.assertRaises(WorkerWatchError):
+                    self.worker.start(scheduler)
+                self.assertIs(watch.call_args.args[2](["late"]), False)
+        self.client.zk.create.assert_not_called()
+        scheduler.notify.assert_not_called()
+
+    def test_registration_gates_snapshots_and_drops_failed_watches(self):
+        scheduler = Mock()
+        callbacks = []
+
+        def watch(name, sid, callback):
+            callbacks.append(callback)
+            callback(["stale"])
+
+        def register(name, sid):
+            callbacks[-1](["latest"])
+            scheduler.notify.assert_not_called()
+            if len(callbacks) == 1:
+                raise RuntimeError("registration failed")
+
+        self.client.watch_worker_tasks = watch
+        self.client.register_worker = register
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            self.worker.start(scheduler)
+        self.worker.start(scheduler)
+        self.assertIs(callbacks[0](["aborted"]), False)
+        scheduler.notify.assert_called_once_with(self.worker, ("latest",))
+        callbacks[1](["next"])
+        scheduler.notify.assert_called_with(self.worker, ["next"])
+
 
 class ListenerIntegration(unittest.TestCase):
     def test_start_and_stop(self):
@@ -95,6 +129,48 @@ class ListenerIntegration(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("ZWM_TEST_ZK_HOSTS"), "Set ZWM_TEST_ZK_HOSTS to a disposable ZooKeeper server")
 class RestrictedChrootIntegration(unittest.TestCase):
+    def test_watch_and_delete_failures_with_two_sessions(self):
+        hosts = os.environ["ZWM_TEST_ZK_HOSTS"]
+        root = "/workcore-" + secrets.token_hex(12)
+        admin = KazooClient(hosts=hosts)
+        self.addCleanup(admin.close)
+        self.addCleanup(admin.stop)
+        admin.start(timeout=5)
+        admin.create(root)
+        self.addCleanup(admin.delete, root, recursive=True)
+        task = root + "/lsyzwm/tasks/inventory-2/t1"
+        registration = root + "/lsyzwm/workers/inventory-2"
+        admin.create(task, b'{"count":5}', makepath=True)
+        with MasterZooClient(hosts + root) as client, MasterZooClient(hosts + root) as other:
+            worker = SampleWorker(sid=2, zk_client=client)
+            scheduler = scheduler_for(self)
+            with patch.object(client.zk, "get_children", side_effect=NoAuthError):
+                with self.assertRaises(WorkerWatchError):
+                    worker.start(scheduler)
+            self.assertIsNone(admin.exists(registration))
+
+            worker.start(scheduler)
+            duplicate = SampleWorker(sid=2, zk_client=other)
+            rejected = Mock()
+            with self.assertRaises(LsyzwmZooNodeExistsError):
+                duplicate.start(rejected)
+            self.assertEqual(admin.exists(registration).ephemeralOwner, client.zk.client_id[0])
+            rejected.notify.assert_not_called()
+
+            with patch.object(worker, "process_task", wraps=worker.process_task) as process:
+                with patch.object(client.zk, "delete", side_effect=ConnectionLoss), \
+                        self.assertLogs("lsyzwm_work_core", "WARNING"):
+                    scheduler.start()
+                    scheduler.clock.until(lambda: scheduler.stats()[worker.worker_id]["retrying"] == 1)
+                    self.assertTrue(admin.exists(task))
+                    self.assertEqual(worker.last_task["count"], 5)
+                scheduler.clock.advance(1)
+                scheduler.clock.until(lambda: admin.exists(task) is None and not scheduler._active)
+                process.assert_called_once_with("t1")
+            self.assertEqual(scheduler.stats()[worker.worker_id]["retrying"], 0)
+            self.assertFalse(rejected.notify.called)
+            scheduler.clock.until(lambda: scheduler.stop().called)
+
     def test_worker_lifecycle(self):
         hosts = os.environ["ZWM_TEST_ZK_HOSTS"]
         root = "/workcore-" + secrets.token_hex(12)
@@ -123,11 +199,10 @@ class RestrictedChrootIntegration(unittest.TestCase):
         released = threading.Event()
         with MasterZooClient(hosts + root, auth_data=auth) as client:
             worker = SampleWorker(sid=2, zk_client=client)
-            worker.register()
+            scheduler = scheduler_for(self)
+            worker.start(scheduler)
             self.assertTrue(admin.exists(registration, watch=lambda event: released.set()).ephemeralOwner)
 
-            scheduler = scheduler_for(self)
-            worker.watch_tasks(scheduler)
             scheduler.start()
             admin.create(task, b'{"count":5}', acl=acl)
             scheduler.clock.until(lambda: admin.exists(task) is None)
